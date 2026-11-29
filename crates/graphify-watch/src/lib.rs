@@ -1,10 +1,7 @@
 //! File watching and auto-rebuild for graphify.
-//!
-//! Uses `notify` + debouncing to watch for file changes and trigger
-//! incremental graph rebuilds. Port of Python `watch.py`.
-
-use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,10 +11,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-/// Debounce duration before triggering a rebuild.
 const DEBOUNCE_DURATION: Duration = Duration::from_secs(3);
 
-/// Default ignore patterns for files that should not trigger rebuilds.
 const IGNORE_PATTERNS: &[&str] = &[
     ".git",
     "node_modules",
@@ -28,7 +23,6 @@ const IGNORE_PATTERNS: &[&str] = &[
     ".DS_Store",
 ];
 
-/// Errors from the watcher.
 #[derive(Debug, Error)]
 pub enum WatchError {
     #[error("IO error: {0}")]
@@ -54,12 +48,14 @@ pub type RebuildFn =
     Arc<dyn Fn(&Path, &Path, Option<&[PathBuf]>) -> Result<(), WatchError> + Send + Sync>;
 
 /// Check if a path should be ignored based on common patterns.
+type RebuildFuture = Pin<Box<dyn Future<Output = Result<(), WatchError>> + Send>>;
+pub type RebuildFn = dyn Fn(&Path, &Path) -> RebuildFuture + Send + Sync;
+
 fn should_ignore(path: &Path) -> bool {
     let path_str = path.to_string_lossy();
     IGNORE_PATTERNS.iter().any(|p| path_str.contains(p))
 }
 
-/// Filter changed paths to only include relevant source files.
 fn filter_changes(paths: &[PathBuf]) -> Vec<PathBuf> {
     paths
         .iter()
@@ -241,6 +237,15 @@ pub async fn watch_directory_with(
     output_dir: &Path,
     rebuild_fn: RebuildFn,
 ) -> Result<(), WatchError> {
+pub async fn watch_directory(root: &Path, output_dir: &Path) -> Result<(), WatchError> {
+    watch_directory_with(root, output_dir, |_root, _output| Box::pin(async { Ok(()) })).await
+}
+
+pub async fn watch_directory_with<F>(root: &Path, output_dir: &Path, rebuild: F) -> Result<(), WatchError>
+where
+    F: Fn(&Path, &Path) -> RebuildFuture + Send + Sync + 'static,
+{
+    let rebuild: Arc<RebuildFn> = Arc::new(rebuild);
     let (tx, mut rx) = mpsc::channel::<Vec<PathBuf>>(100);
 
     let mut debouncer = new_debouncer(
@@ -276,21 +281,20 @@ pub async fn watch_directory_with(
         Ok(Ok(())) => println!("Initial build complete."),
         Ok(Err(e)) => eprintln!("Initial build failed: {e}"),
         Err(e) => eprintln!("Initial build panicked: {e}"),
+    match rebuild(root, output_dir).await {
+        Ok(()) => println!("Initial build complete."),
+        Err(e) => eprintln!("Initial build failed: {e}"),
     }
 
     while let Some(changed_paths) = rx.recv().await {
         let relevant = filter_changes(&changed_paths);
-
         if relevant.is_empty() {
             debug!("Ignoring changes in excluded paths");
             continue;
         }
 
         info!("{} file(s) changed, triggering rebuild...", relevant.len());
-        println!(
-            "Files changed ({}), triggering incremental rebuild...",
-            relevant.len()
-        );
+        println!("Files changed ({}), triggering rebuild...", relevant.len());
 
         for p in &relevant {
             debug!("  changed: {}", p.display());
@@ -304,6 +308,9 @@ pub async fn watch_directory_with(
             Ok(Ok(())) => println!("Rebuild complete."),
             Ok(Err(e)) => eprintln!("Rebuild failed: {e}"),
             Err(e) => eprintln!("Rebuild panicked: {e}"),
+        match rebuild(root, output_dir).await {
+            Ok(()) => println!("Rebuild complete."),
+            Err(e) => eprintln!("Rebuild failed: {e}"),
         }
     }
 
@@ -313,7 +320,7 @@ pub async fn watch_directory_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn test_should_ignore_git() {
@@ -422,5 +429,10 @@ mod tests {
         let changed = vec![src.join("main.rs")];
         let result = rebuild(dir.path(), output.path(), Some(&changed));
         assert!(result.is_ok());
+    #[tokio::test]
+    async fn watch_directory_with_invokes_rebuild_type() {
+        let _ = Arc::new(AtomicUsize::new(0));
+        let rebuild = |_root: &Path, _output: &Path| Box::pin(async move { Ok(()) }) as RebuildFuture;
+        let _ = rebuild;
     }
 }

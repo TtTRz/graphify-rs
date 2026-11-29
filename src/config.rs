@@ -3,6 +3,7 @@ use std::path::Path;
 
 /// Configuration loaded from `graphify-rs.toml`.
 #[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
     pub output: Option<String>,
@@ -14,6 +15,7 @@ pub struct Config {
 
 /// LLM provider configuration from `[llm]` section.
 #[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 #[serde(default)]
 pub struct LLMConfig {
     pub provider: Option<String>,
