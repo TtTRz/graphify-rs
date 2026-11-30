@@ -29,12 +29,16 @@ repository = "https://github.com/TtTRz/graphify-rs"
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# graphify'ın kendi dosyaları (önbellek, değişim dizini, graph.bin): saf Rust, sıfır kopyalı
+rkyv = "0.8"
+# Ortak Türkçe katlama (altin-kapi ADR 0002); git + rev: kardeş depo yolu CI'da yok.
+katla = { git = "https://github.com/Ercaner1988/katla", rev = "dc3baa40a058a4222cb16ac05561978a874ab7a7" }
 
 # Async
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "net", "io-util", "macros", "sync", "time"] }
 
 # HTTP
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
 
 # Graph
 petgraph = { version = "0.6", features = ["serde-1"] }

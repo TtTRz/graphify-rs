@@ -47,6 +47,9 @@ enum Commands {
         no_llm: bool,
         #[arg(long)]
         code_only: bool,
+        /// Skip community detection (clustering) for large corpora
+        #[arg(long)]
+        no_cluster: bool,
         /// Export formats (comma-separated). Available: json,html,graphml,cypher,svg,wiki,obsidian,report. Default: json,report
         #[arg(long, value_delimiter = ',')]
         format: Vec<String>,
@@ -278,12 +281,16 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .init();
 
+    let stack_size = std::env::var("RUST_MIN_STACK")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(16 * 1024 * 1024);
+
+    let mut pool_builder = rayon::ThreadPoolBuilder::new().stack_size(stack_size);
     if let Some(jobs) = cli.jobs {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(jobs)
-            .build_global()
-            .ok(); // ignore if already initialized
+        pool_builder = pool_builder.num_threads(jobs);
     }
+    pool_builder.build_global().ok();
 
     match cli.command {
         Commands::Build {
@@ -291,6 +298,7 @@ async fn main() -> Result<()> {
             output,
             no_llm,
             code_only,
+            no_cluster,
             format,
             max_viz_nodes,
         } => {
@@ -316,6 +324,7 @@ async fn main() -> Result<()> {
                 &effective_output,
                 effective_no_llm,
                 effective_code_only,
+                no_cluster,
                 &effective_formats,
                 verb,
                 cli.jobs,
@@ -333,21 +342,11 @@ async fn main() -> Result<()> {
             budget,
             graph,
         } => {
-            let graph_path = graph.unwrap_or_else(|| {
-                paths::resolve_default_output(Path::new("."))
-                    .join("graph.json")
-                    .to_string_lossy()
-                    .to_string()
-            });
+            let graph_path = graph.unwrap_or_else(paths::default_graph_path);
             cmd_query(&question, dfs, budget, &graph_path)?;
         }
         Commands::Benchmark { graph_path } => {
-            let gp = graph_path.unwrap_or_else(|| {
-                paths::resolve_default_output(Path::new("."))
-                    .join("graph.json")
-                    .to_string_lossy()
-                    .to_string()
-            });
+            let gp = graph_path.unwrap_or_else(paths::default_graph_path);
             let result = graphify_benchmark::run_benchmark(Path::new(&gp), None)?;
             graphify_benchmark::print_benchmark(&result);
         }
@@ -439,12 +438,7 @@ async fn main() -> Result<()> {
             println!("Saved to {}", out.display());
         }
         Commands::Serve { graph } => {
-            let graph_str = graph.unwrap_or_else(|| {
-                paths::resolve_default_output(Path::new("."))
-                    .join("graph.json")
-                    .to_string_lossy()
-                    .to_string()
-            });
+            let graph_str = graph.unwrap_or_else(paths::default_graph_path);
             let graph_path = Path::new(&graph_str);
             if !graph_path.exists() {
                 tracing::info!("{} not found, running auto-build...", graph_path.display());
@@ -458,6 +452,7 @@ async fn main() -> Result<()> {
                     &output_dir,
                     true,
                     true,
+                    false,
                     &["json".to_string()],
                     Verbosity::Quiet,
                     None,
@@ -474,42 +469,49 @@ async fn main() -> Result<()> {
             output,
             no_llm,
         } => {
-            let out_dir = output.unwrap_or_else(|| {
-                paths::resolve_default_output(Path::new(&path))
-                    .to_string_lossy()
-                    .to_string()
-            });
+            // Watch previously used an AST-only rebuild that never loaded
+            // `graphify-rs.toml`: doc/paper files got no semantic extraction, so
+            // every rebuild overwrote a full graph with a code-only one. Resolve
+            // the same settings `build` does and reuse its pipeline.
             let app_cfg = config::load_config(Path::new(&path));
+            let out_dir = match output {
+                Some(o) => o,
+                None => app_cfg.output.clone().unwrap_or_else(|| {
+                    paths::resolve_default_output(Path::new(&path))
+                        .to_string_lossy()
+                        .to_string()
+                }),
+            };
             let effective_no_llm = no_llm || app_cfg.no_llm.unwrap_or(false);
             let effective_code_only = app_cfg.code_only.unwrap_or(false);
-            let effective_formats = app_cfg.formats.unwrap_or_default();
+            let effective_formats = app_cfg.formats.clone().unwrap_or_default();
             let llm_cfg = app_cfg.llm.clone();
-            graphify_watch::watch_directory_with(
-                Path::new(&path),
-                Path::new(&out_dir),
-                move |watch_root, watch_output| {
-                    let watch_root = watch_root.to_path_buf();
-                    let watch_output = watch_output.to_path_buf();
-                    let llm_cfg = llm_cfg.clone();
-                    let formats = effective_formats.clone();
-                    Box::pin(async move {
-                        cmd_build::cmd_build(
-                            watch_root.to_string_lossy().as_ref(),
-                            watch_output.to_string_lossy().as_ref(),
+            let jobs = cli.jobs;
+            let handle = tokio::runtime::Handle::current();
+
+            let rebuild_fn: graphify_watch::RebuildFn = std::sync::Arc::new(
+                move |root: &Path, out: &Path, _changed: Option<&[PathBuf]>| {
+                    // Runs on a spawn_blocking thread, so block_on is safe here
+                    // (never called from a runtime worker thread).
+                    handle
+                        .block_on(cmd_build::cmd_build(
+                            &root.to_string_lossy(),
+                            &out.to_string_lossy(),
                             effective_no_llm,
                             effective_code_only,
-                            &formats,
-                            Verbosity::Normal,
+                            false,
+                            &effective_formats,
+                            verb,
+                            jobs,
                             None,
-                            None,
-                            llm_cfg,
-                        )
-                        .await
+                            llm_cfg.clone(),
+                        ))
                         .map_err(|e| graphify_watch::WatchError::Rebuild(e.to_string()))
-                    })
                 },
-            )
-            .await?;
+            );
+
+            graphify_watch::watch_directory_with(Path::new(&path), Path::new(&out_dir), rebuild_fn)
+                .await?;
         }
         Commands::Ingest { url, output } => {
             let out_dir = output.unwrap_or_else(|| {
@@ -524,12 +526,7 @@ async fn main() -> Result<()> {
             cmd_diff(&old, &new, &output)?;
         }
         Commands::Stats { graph } => {
-            let gp = graph.unwrap_or_else(|| {
-                paths::resolve_default_output(Path::new("."))
-                    .join("graph.json")
-                    .to_string_lossy()
-                    .to_string()
-            });
+            let gp = graph.unwrap_or_else(paths::default_graph_path);
             cmd_stats(&gp)?;
         }
         Commands::Affected {
@@ -539,12 +536,7 @@ async fn main() -> Result<()> {
             output,
             graph,
         } => {
-            let gp = graph.unwrap_or_else(|| {
-                paths::resolve_default_output(Path::new("."))
-                    .join("graph.json")
-                    .to_string_lossy()
-                    .to_string()
-            });
+            let gp = graph.unwrap_or_else(paths::default_graph_path);
             cmd_affected(&files, stdin, depth, &output, &gp)?;
         }
         Commands::Completions { shell } => {
@@ -565,11 +557,7 @@ fn cmd_query(question: &str, use_dfs: bool, budget: usize, graph_path: &str) -> 
         anyhow::bail!("Graph file not found: {}", gp.display());
     }
 
-    let json_str = std::fs::read_to_string(&gp).context("Could not read graph file")?;
-    let json_value: serde_json::Value =
-        serde_json::from_str(&json_str).context("Could not parse graph JSON")?;
-    let graph = graphify_core::graph::KnowledgeGraph::from_node_link_json(&json_value)
-        .context("Could not load graph from JSON")?;
+    let graph = graphify_core::graph::KnowledgeGraph::yukle(&gp).context("Could not load graph")?;
 
     let terms: Vec<String> = question
         .split_whitespace()
@@ -607,19 +595,10 @@ fn cmd_diff(old_path: &str, new_path: &str, output_format: &str) -> Result<()> {
         anyhow::bail!("New graph file not found: {}", new_p.display());
     }
 
-    let old_json: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&old_p).context("Could not read old graph file")?,
-    )
-    .context("Could not parse old graph JSON")?;
-    let new_json: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&new_p).context("Could not read new graph file")?,
-    )
-    .context("Could not parse new graph JSON")?;
-
-    let old_graph = graphify_core::graph::KnowledgeGraph::from_node_link_json(&old_json)
-        .context("Could not load old graph")?;
-    let new_graph = graphify_core::graph::KnowledgeGraph::from_node_link_json(&new_json)
-        .context("Could not load new graph")?;
+    let old_graph =
+        graphify_core::graph::KnowledgeGraph::yukle(&old_p).context("Could not load old graph")?;
+    let new_graph =
+        graphify_core::graph::KnowledgeGraph::yukle(&new_p).context("Could not load new graph")?;
 
     let diff = graphify_analyze::graph_diff(&old_graph, &new_graph);
 
@@ -719,11 +698,7 @@ fn cmd_stats(graph_path: &str) -> Result<()> {
         anyhow::bail!("Graph file not found: {}", gp.display());
     }
 
-    let json_str = std::fs::read_to_string(&gp).context("Could not read graph file")?;
-    let json_value: serde_json::Value =
-        serde_json::from_str(&json_str).context("Could not parse graph JSON")?;
-    let graph = graphify_core::graph::KnowledgeGraph::from_node_link_json(&json_value)
-        .context("Could not load graph from JSON")?;
+    let graph = graphify_core::graph::KnowledgeGraph::yukle(&gp).context("Could not load graph")?;
 
     let node_count = graph.node_count();
     let edge_count = graph.edge_count();
@@ -847,11 +822,7 @@ fn cmd_affected(
         anyhow::bail!("Graph file not found: {}", gp.display());
     }
 
-    let json_str = std::fs::read_to_string(&gp).context("Could not read graph file")?;
-    let json_value: serde_json::Value =
-        serde_json::from_str(&json_str).context("Could not parse graph JSON")?;
-    let graph = graphify_core::graph::KnowledgeGraph::from_node_link_json(&json_value)
-        .context("Could not load graph from JSON")?;
+    let graph = graphify_core::graph::KnowledgeGraph::yukle(&gp).context("Could not load graph")?;
 
     let mut changed_files: Vec<String> = files.to_vec();
     if read_stdin {
@@ -962,7 +933,7 @@ fn cmd_affected(
 }
 
 fn is_test_file(path: &str) -> bool {
-    let lp = path.to_lowercase();
+    let lp = path.to_ascii_lowercase();
     let name = lp.rsplit('/').next().unwrap_or(&lp);
     lp.contains("/tests/")
         || lp.contains("/__tests__/")

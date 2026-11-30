@@ -299,11 +299,7 @@ fn should_skip_entry(entry: &walkdir::DirEntry, root: &Path, ignore_set: &Ignore
         }
     }
 
-    if ignore_set.is_ignored(entry.path(), root) {
-        return true;
-    }
-
-    false
+    ignore_set.is_ignored(entry.path(), root)
 }
 
 /// Returns `true` if a directory name is a known "noise" directory.
@@ -485,18 +481,25 @@ mod tests {
         let dir = make_test_tree();
         fs::write(dir.path().join(".graphifyignore"), "*.py\nREADME.md\n").unwrap();
 
-        let result = detect(dir.path());
+        let index_dir = tempfile::tempdir().unwrap();
+        let results = [
+            detect(dir.path()),
+            detect_fast(dir.path(), &index_dir.path().join("index")).0,
+        ];
 
-        let all_paths: Vec<&String> = result.files.values().flat_map(|v| v.iter()).collect();
-        assert!(
-            !all_paths.iter().any(|p| p.ends_with(".py")),
-            ".py files should be ignored"
-        );
-        assert!(
-            !all_paths.iter().any(|p| p.contains("README.md")),
-            "README.md should be ignored"
-        );
-        assert_eq!(result.graphifyignore_patterns, 2);
+        for result in results {
+            let all_paths: Vec<&String> = result.files.values().flat_map(|v| v.iter()).collect();
+            assert!(
+                !all_paths.iter().any(|p| p.ends_with(".py")),
+                ".py files should be ignored"
+            );
+            assert!(
+                !all_paths.iter().any(|p| p.contains("README.md")),
+                "README.md should be ignored"
+            );
+            assert!(all_paths.iter().any(|p| p.ends_with("main.rs")));
+            assert_eq!(result.graphifyignore_patterns, 2);
+        }
     }
 
     #[test]

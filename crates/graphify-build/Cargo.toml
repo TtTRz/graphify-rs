@@ -10,8 +10,9 @@ description = "Graph assembly and deduplication for graphify"
 graphify-core.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
-rusqlite = { version = "0.31", features = ["bundled"] }
-serde_json.workspace = true
+# 0.41: RUSTSEC-2026-0459 onarımı (libsqlite3-sys 0.39 / SQLite 3.54).
+# kesfuzzunun ile aynı sürümde kalınmalı; `links="sqlite3"` tek sürüm kısıtı.
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"
